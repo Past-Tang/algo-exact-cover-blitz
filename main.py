@@ -1,9 +1,8 @@
-# Exact Cover Blitz (R <= 64, C <= 30) — 65-bit SWAR Lane Solver + Witness-Guided Lex-First Search.
-# Direct 65-bit lane row masks, shift-OR bit-matrix packing, 5-step SWAR conflict folding,
-# unit-propagation unique-completion shortcut, monotonic dead-state cache, and fast process exit.
+# Exact Cover Blitz (R <= 64, C <= 30) — Unified 65-Bit SWAR Lane Solver (v3).
+# Direct 65-bit lane masks, zero-copy shift-OR packing, 5-step SWAR conflict folding,
+# 1-based bit_length indexing, delayed dead-state cache, unique-prop shortcut & os._exit(0).
 import os
 
-_M64 = 0xFFFFFFFFFFFFFFFF
 _TBIT = {str(c).encode(): 1 << (65 * c + 64) for c in range(30)}
 _LONE = [0]
 for _c in range(30):
@@ -21,101 +20,72 @@ def _solve(R, C, lines, start):
         return "-1"
 
     raw_top = [m0] + [sum(map(bg, ln.split())) for ln in lines[start + 1 : start + R]]
-    row_top = list(dict.fromkeys(raw_top))
-    n = len(row_top)
+    row_top = [0, *dict.fromkeys(raw_top)]
+    n = len(row_top) - 1
     if n == 1:
         return "-1"
-    oid = None if n == R else [raw_top.index(m) for m in row_top]
 
     col_pack = 0
     for m in reversed(row_top):
         col_pack = (col_pack << 1) | m
-    col_pack >>= 64
+    col_pack >>= 65
 
-    m64 = _M64
+    m64 = 0xFFFFFFFFFFFFFFFF
     l_sub = l_top - l_one
     all_av = (1 << n) - 1
-    compat = [0] * n
+    compat = [0] * (n + 1)
 
-    def ensure(r, _rt=row_top, _cp=col_pack, _aav=all_av, _lo=l_one, _m64=m64, _ck=compat):
-        rt = _rt[r]
-        x = _cp & (rt - (rt >> 64))
+    def ensure(r):
+        rt = row_top[r]
+        x = col_pack & (rt - (rt >> 64))
         x |= x >> 1040
         x |= x >> 520
         x |= x >> 260
         x |= x >> 130
         x |= x >> 65
-        ck = (_aav ^ (x & _m64)) * _lo
-        _ck[r] = ck
+        ck = (all_av ^ (x & m64)) * l_one
+        compat[r] = ck
         return ck
 
-    atop = l_top
-    av = all_av
-    M = col_pack
-    ans_bits = witness = 0
-
-    def prop():
-        nonlocal atop, av, M, ans_bits, witness
-        while atop:
-            mm1 = M + l_sub
-            if not witness and (mm1 & atop) != atop:
-                return False
-            xc = ((M & mm1) + l_sub) & atop
-            if xc == atop:
-                return True
-            frb = (M >> ((atop ^ xc).bit_length() - 65)) & m64
-            fr = frb.bit_length() - 1
-            ans_bits |= frb
-            witness ^= witness & frb
-            atop ^= row_top[fr]
-            if not atop:
-                return True
-            cp = compat[fr] or ensure(fr)
-            av &= cp & m64
-            M &= cp
-        return True
-
-    if not prop():
-        return "-1"
-
     dead = set()
-    dadd = dead.add
+    bt = 0
 
     def find_one(at0, M_c, M_m1):
+        nonlocal bt
         at_c = at0
         forced = 0
         while True:
             M1 = M_c & M_m1
             M1_m1 = M1 + l_sub
             xc = M1_m1 & at_c
-            if xc != at_c:
-                rb = (M_c >> ((at_c ^ xc).bit_length() - 65)) & m64
-                r = rb.bit_length() - 1
-                forced |= rb
-                at_c ^= row_top[r]
-                if not at_c:
-                    return -forced
-                M_c &= compat[r] or ensure(r)
-                M_m1 = M_c + l_sub
-                if (M_m1 & at_c) != at_c:
-                    return 0
-                continue
-            while True:
-                M1 &= M1_m1
-                M1_m1 = M1 + l_sub
-                xc = M1_m1 & at_c
-                if xc != at_c:
-                    cands = (M_c >> ((at_c ^ xc).bit_length() - 65)) & m64
-                    break
-            break
+            if xc == at_c:
+                break
+            rb = (M_c >> ((at_c ^ xc).bit_length() - 65)) & m64
+            r = rb.bit_length()
+            forced |= rb
+            at_c ^= row_top[r]
+            if not at_c:
+                return -forced
+            M_c &= compat[r] or ensure(r)
+            M_m1 = M_c + l_sub
+            if (M_m1 & at_c) != at_c:
+                return 0
 
         if dead and at_c != at0 and at_c in dead:
             return 0
 
+        while True:
+            M1 &= M1_m1
+            M1_m1 = M1 + l_sub
+            xc = M1_m1 & at_c
+            if xc != at_c:
+                cands = (M_c >> ((at_c ^ xc).bit_length() - 65)) & m64
+                break
+
         while cands:
             rb = cands & -cands
             cands ^= rb
-            r = rb.bit_length() - 1
+            r = rb.bit_length()
             nat = at_c ^ row_top[r]
             if not nat:
                 return forced | rb
@@ -129,92 +99,96 @@ def _solve(R, C, lines, start):
             if sub:
                 return forced | rb | (-sub if sub < 0 else sub)
 
-        dadd(at_c)
-        if at_c != at0:
-            dadd(at0)
+        bt += 1
+        if bt > 40:
+            dead.add(at_c)
+            dead.add(at0)
         return 0
 
-    tries = 0
-    while atop:
-        if witness:
-            w_bit = witness & -witness
-            cands = av & (w_bit - 1)
-        elif tries < 3 and av and len(dead) < 16:
-            tries += 1
-            w_bit = 0
-            cands = av & -av
-        else:
-            if not av:
-                return "-1"
-            mm1 = M + l_sub
-            if (mm1 & atop) != atop:
-                return "-1"
-            witness = find_one(atop, M, mm1)
-            if not witness:
-                return "-1"
-            if witness < 0:
-                ans_bits |= -witness
-                break
-            continue
+    atop = l_top
+    av = all_av
+    M = col_pack
+    ans = wit = tries = 0
 
-        while cands:
-            rb = cands & -cands
-            cands ^= rb
-            av ^= rb
-            r = rb.bit_length() - 1
-            rt = row_top[r]
-            nat = atop ^ rt
-            if not nat:
-                ans_bits |= rb
-                atop = 0
-                break
-            M ^= rt >> (64 - r)
-            if not (dead and nat in dead):
-                cp = compat[r] or ensure(r)
-                nM = M & cp
-                nM_m1 = nM + l_sub
-                if (nM_m1 & nat) == nat:
-                    sub = find_one(nat, nM, nM_m1)
-                    if sub:
-                        ans_bits |= rb
-                        if sub < 0:
-                            ans_bits |= -sub
-                            atop = 0
-                            break
-                        atop, av, M, witness = nat, av & cp & m64, nM, sub
-                        prop()
-                        break
-            if not prop():
+    while atop:
+        while True:
+            mm1 = M + l_sub
+            if not wit and (mm1 & atop) != atop:
                 return "-1"
+            xc = ((M & mm1) + l_sub) & atop
+            if xc != atop:
+                frb = (M >> ((atop ^ xc).bit_length() - 65)) & m64
+            elif wit:
+                w_bit = wit & -wit
+                cands = av & (w_bit - 1)
+                if cands:
+                    rb = cands & -cands
+                    break
+                frb = w_bit
+            elif tries < 3 and bt < 10:
+                tries += 1
+                rb = av & -av
+                break
+            else:
+                wit = find_one(atop, M, mm1)
+                if not wit:
+                    return "-1"
+                if wit < 0:
+                    ans |= -wit
+                    atop = 0
+                    break
+                continue
+            fr = frb.bit_length()
+            ans |= frb
+            wit ^= wit & frb
+            atop ^= row_top[fr]
             if not atop:
                 break
-            cands &= av
-            if w_bit and not (witness & w_bit):
-                break
-        else:
-            if w_bit and atop:
-                r = w_bit.bit_length() - 1
-                ans_bits |= w_bit
-                atop ^= row_top[r]
-                if not atop:
-                    break
-                cp = compat[r] or ensure(r)
-                av = (av ^ w_bit) & cp & m64
-                M &= cp
-                witness ^= w_bit
-                prop()
+            cp = compat[fr] or ensure(fr)
+            av &= cp
+            M &= cp
+        if not atop:
+            break
+
+        av ^= rb
+        r = rb.bit_length()
+        rt = row_top[r]
+        nat = atop ^ rt
+        if not nat:
+            ans |= rb
+            break
+        M ^= rt >> (65 - r)
+        if not (dead and nat in dead):
+            cp = compat[r] or ensure(r)
+            nM = M & cp
+            nM_m1 = nM + l_sub
+            if (nM_m1 & nat) == nat:
+                sub = find_one(nat, nM, nM_m1)
+                if sub:
+                    ans |= rb
+                    if sub < 0:
+                        ans |= -sub
+                        break
+                    atop, av, M, wit = nat, av & cp, nM, sub
 
     out = []
-    while ans_bits:
-        rb = ans_bits & -ans_bits
-        ans_bits ^= rb
-        r = rb.bit_length() - 1
-        out.append(str(r if oid is None else oid[r]))
+    while ans:
+        rb = ans & -ans
+        ans ^= rb
+        r = rb.bit_length()
+        out.append(str(r - 1 if n == R else raw_top.index(row_top[r])))
     return " ".join(out)
 
 
-def solve_bytes(raw):
-    lines = raw.splitlines()
+if __name__ == "__main__":
+    g = os.environ.get
+    in_d = g("MAKEFUN_INPUT_DIR", "/input")
+    out_d = g("MAKEFUN_OUTPUT_DIR", "/output")
+    for fn in os.listdir(in_d):
+        if fn.endswith(".in"):
+            break
+    with open(in_d + "/" + fn, "rb") as f:
+        lines = f.read().splitlines()
     idx = 1
     out = []
     for _ in range(int(lines[0])):
@@ -222,18 +196,6 @@ def solve_bytes(raw):
         idx += 1
         out.append(_solve(R, C, lines, idx))
         idx += R
-    return ("\n".join(out) + "\n").encode("ascii")
-
-
-if __name__ == "__main__":
-    env = os.environ.get
-    in_dir = env("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = env("MAKEFUN_OUTPUT_DIR", "/output")
-    files = os.listdir(in_dir)
-    name = next((f for f in files if f.endswith(".in")), files[0])
-    with open(f"{in_dir}/{name}", "rb") as f:
-        res = solve_bytes(f.read())
-    stem = name[:-3] if name.endswith(".in") else name
-    with open(f"{out_dir}/{stem}.out", "wb") as f:
-        f.write(res)
+    with open(out_d + "/" + fn[:-3] + ".out", "wb") as f:
+        f.write(("\n".join(out) + "\n").encode("ascii"))
     os._exit(0)
